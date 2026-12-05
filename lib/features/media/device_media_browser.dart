@@ -3,7 +3,6 @@
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -226,10 +225,12 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
       final end = count < targetLength ? count : targetLength;
       final firstPage = await album.getAssetListRange(start: 0, end: end);
       if (!mounted) return;
-      final visibleIds = firstPage.map((asset) => asset.id).toSet();
+      // Check cached selections against the filesystem instead of only the
+      // currently loaded page: Select all can cache assets beyond that page.
+      // A valid item outside the visible range must not be deselected.
       final stalePaths = <String>[];
       for (final entry in _assetPaths.entries.toList()) {
-        if (!visibleIds.contains(entry.key)) {
+        if (!await File(entry.value).exists()) {
           stalePaths.add(entry.value);
           _assetPaths.remove(entry.key);
           _thumbnailFutures.remove(entry.key);
