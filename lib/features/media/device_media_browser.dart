@@ -6,6 +6,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -43,6 +44,7 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
   static const String _permissionRequestedKey = 'plazma_media_permission_requested';
   static const int _pageSize = 48;
   static Future<PermissionState>? _permissionCheck;
+  static Future<void>? _changeNotifyStart;
 
   static Future<PermissionState> _ensureMediaPermission() {
     return _permissionCheck ??= _readOrRequestMediaPermission().whenComplete(() {
@@ -79,6 +81,8 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
   bool _loaded = false;
   bool _hasMore = false;
   bool _needsRefresh = false;
+  int _mediaChangeRevision = 0;
+  Timer? _mediaRefreshDebounce;
   String? _message;
   String _searchQuery = '';
 
@@ -87,12 +91,43 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     DeviceMediaBrowser.deleteSelected[widget.kind] = _deleteSelectedAssets;
+    PhotoManager.addChangeCallback(_handleMediaLibraryChange);
     widget.parentScrollController?.addListener(_handleParentScroll);
     if (widget.enabled) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && widget.enabled) _load();
       });
     }
+  }
+
+  void _handleMediaLibraryChange(MethodCall call) {
+    if (!mounted || Platform.isWindows || Platform.isLinux) return;
+    _mediaChangeRevision++;
+    if (!widget.enabled) {
+      _needsRefresh = true;
+      return;
+    }
+    _scheduleMediaRefresh();
+  }
+
+  void _scheduleMediaRefresh() {
+    _mediaRefreshDebounce?.cancel();
+    _needsRefresh = true;
+    _mediaRefreshDebounce = Timer(const Duration(milliseconds: 450), () {
+      if (!mounted || !widget.enabled) return;
+      if (_loading || _loadingMore || _selectingAll) {
+        _needsRefresh = true;
+        return;
+      }
+      unawaited(_load());
+    });
+  }
+
+  static Future<void> _startMediaChangeNotifications() {
+    return _changeNotifyStart ??= PhotoManager.startChangeNotify().catchError((error) {
+      _changeNotifyStart = null;
+      debugPrint('Plazma media change notifications unavailable: $error');
+    });
   }
 
   @override
@@ -121,6 +156,8 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
   @override
   void dispose() {
     widget.parentScrollController?.removeListener(_handleParentScroll);
+    _mediaRefreshDebounce?.cancel();
+    PhotoManager.removeChangeCallback(_handleMediaLibraryChange);
     if (DeviceMediaBrowser.deleteSelected[widget.kind] == _deleteSelectedAssets) {
       DeviceMediaBrowser.deleteSelected.remove(widget.kind);
     }
@@ -142,6 +179,7 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
 
   Future<void> _load() async {
     if (!widget.enabled || _loading) return;
+    final revisionAtLoadStart = _mediaChangeRevision;
     setState(() {
       _loading = true;
       _message = null;
@@ -161,6 +199,7 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
         }
         return;
       }
+      await _startMediaChangeNotifications();
       final albums = await PhotoManager.getAssetPathList(
         type: _requestType,
         onlyAll: true,
@@ -187,6 +226,19 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
       final end = count < targetLength ? count : targetLength;
       final firstPage = await album.getAssetListRange(start: 0, end: end);
       if (!mounted) return;
+      final visibleIds = firstPage.map((asset) => asset.id).toSet();
+      final stalePaths = <String>[];
+      for (final entry in _assetPaths.entries.toList()) {
+        if (!visibleIds.contains(entry.key)) {
+          stalePaths.add(entry.value);
+          _assetPaths.remove(entry.key);
+          _thumbnailFutures.remove(entry.key);
+          _musicMetadataFutures.remove(entry.key);
+        }
+      }
+      for (final stalePath in stalePaths) {
+        if (widget.selectedPaths.contains(stalePath)) widget.onSelect(File(stalePath));
+      }
       setState(() {
         _album = album;
         _assets = firstPage;
@@ -194,7 +246,7 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
         _hasMore = firstPage.length < count;
         _thumbnailFutures.clear();
         _loaded = true;
-        _needsRefresh = false;
+        _needsRefresh = _mediaChangeRevision != revisionAtLoadStart;
         _message = firstPage.isEmpty ? 'No $_label found on this device.' : null;
       });
     } catch (error) {
@@ -205,7 +257,10 @@ class _DeviceMediaBrowserState extends State<DeviceMediaBrowser>
         });
       }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) {
+        setState(() => _loading = false);
+        if (_needsRefresh && widget.enabled) _scheduleMediaRefresh();
+      }
     }
   }
 
